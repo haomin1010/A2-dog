@@ -1,5 +1,6 @@
 """Opt-in supervised A2 trial. One control mailbox per in-flight topology leg."""
 import asyncio
+import logging
 import math
 from pathlib import Path
 from time import monotonic
@@ -7,14 +8,33 @@ from time import monotonic
 from .nav import PcdSlamNav, planar_dist
 from .topology import distance_to_edge
 
+log = logging.getLogger(__name__)
+HOLD_M, HOLD_RAD = .025, .05
+QUIET_MPS, QUIET_RADPS = .05, .08
+SETTLE_M, SETTLE_RAD = .010, .020
+
 
 def require(ok, msg):
     if not ok:
         raise RuntimeError(msg)
 
 
-def stable(a, b):
-    return planar_dist(a, b) < .025 and abs(math.remainder(a["yaw"] - b["yaw"], math.tau)) < .05
+def delta(a, b):
+    return planar_dist(a, b), abs(math.remainder(a["yaw"] - b["yaw"], math.tau))
+
+
+def settled(a, b):
+    distance, yaw = delta(a, b)
+    return distance < SETTLE_M and yaw < SETTLE_RAD
+
+
+def snapshot(p, o, c):
+    # Keep coordinates in the PC2 process log only, never in the spoken error.
+    def pose(v):
+        return tuple(round(v[k], 6) for k in ("x", "y", "yaw", "age"))
+    sm = c["stateMachine"]
+    return dict(slam=pose(p), odom=pose(o), state=sm["state"], ctrl_age=c["age"],
+                velocity=tuple(sm.get(k) for k in ("vx", "vy", "vyaw")))
 
 
 def old_interrupt(result, elapsed, before_ack, old_finished, seen_new, consumed):
@@ -93,21 +113,43 @@ class LegControl:
         sm = c["stateMachine"]
         if not self.real:
             return sm["isPause"] is True
-        return math.hypot(sm["vx"], sm["vy"]) < .05 and abs(sm["vyaw"]) < .08
+        return math.hypot(sm["vx"], sm["vy"]) < QUIET_MPS and abs(sm["vyaw"]) < QUIET_RADPS
 
     def check_hold(self):
         p, o, c = self.sample()
         require(c["stateMachine"]["state"].upper() == self.held_state, "暂停期间控制阶段变化")
-        require(self.quiet(c) and stable(self.anchor[0], p) and stable(self.anchor[1], o),
-                "暂停期间位姿或速度异常")
+        sm = c["stateMachine"]
+        faults = []
+        if self.real:
+            if not math.hypot(sm["vx"], sm["vy"]) < QUIET_MPS:
+                faults.append("控制线速度")
+            if not abs(sm["vyaw"]) < QUIET_RADPS:
+                faults.append("控制角速度")
+        elif not self.quiet(c):
+            faults.append("暂停标志")
+        drift = {}
+        for label, ref, now in (("SLAM", self.anchor[0], p), ("里程计", self.anchor[1], o)):
+            distance, yaw = delta(ref, now)
+            drift[label] = (round(distance, 7), round(yaw, 7))
+            if not distance < HOLD_M:
+                faults.append(label + "位移")
+            if not yaw < HOLD_RAD:
+                faults.append(label + "航向")
+        if faults:
+            reason = "、".join(faults)
+            log.error("hold_fault goal=%s elapsed=%.3f cause=%s drift_m_rad=%s "
+                      "limits_m_rad_mps_radps=%s sample=%s", self.name,
+                      monotonic() - self.anchor[2], reason, drift,
+                      (HOLD_M, HOLD_RAD, QUIET_MPS, QUIET_RADPS), snapshot(p, o, c))
+            raise RuntimeError("暂停期间异常：" + reason)
 
     async def pause(self):
         self.phase = "stopping"
-        log = None
+        planner_log = None
         try:
             if self.real:
-                log = (Path.home() / "graph_pid_ws/bin/logs/controller/INFO.log").open(errors="replace")
-                log.seek(0, 2)
+                planner_log = (Path.home() / "graph_pid_ws/bin/logs/controller/INFO.log").open(errors="replace")
+                planner_log.seek(0, 2)
             sent = monotonic()
             if self.real:
                 ack = await asyncio.to_thread(self.nav.call, 1201)
@@ -116,32 +158,42 @@ class LegControl:
                 await asyncio.to_thread(self.nav.pause)
             seen = False
             self.anchor = None
+            candidate = None
+            self.held_state = None
             while True:
                 await asyncio.sleep(.04)
                 p, o, c = self.sample()
                 now = monotonic()
-                require(now - sent < 1.35, "停车未确认")
-                if log:
-                    lines = log.read()
+                if now - sent >= 1.35:
+                    log.error("settle_timeout goal=%s elapsed=%.3f planner_pause=%s sample=%s",
+                              self.name, now - sent, seen, snapshot(p, o, c))
+                    raise RuntimeError("停车未确认")
+                if planner_log:
+                    lines = planner_log.read()
                     require("PLANNER RECOVER" not in lines and "PLANNER Stop" not in lines, "任务已变化")
                     seen |= "PLANNER Pause" in lines
                 state = c["stateMachine"]["state"].upper()
                 # Wait for new, stationary evidence from all three streams. A transition
                 # into final alignment restarts the dwell time, never the stop deadline.
                 if self.quiet(c) and max(p["age"], o["age"], c["age"]) < now - sent:
-                    if (not self.anchor or self.held_state != state or
-                            not stable(self.anchor[0], p) or not stable(self.anchor[1], o)):
-                        self.anchor = p, o, now
+                    if (not candidate or self.held_state != state or
+                            not settled(candidate[0], p) or not settled(candidate[1], o)):
+                        candidate = p.copy(), o.copy(), now
                         self.held_state = state
-                    dwell = now - self.anchor[2]
+                    dwell = now - candidate[2]
                     if (dwell >= .25 and max(p["age"], o["age"], c["age"]) < dwell
                             and (seen or c["stateMachine"].get("isPause") is True)):
+                        # Freeze once, at the END of settling. Never follow a creeping body.
+                        self.anchor = p.copy(), o.copy(), now
+                        log.info("hold_anchor goal=%s elapsed=%.3f dwell=%.3f "
+                                 "settle_limits_m_rad=%s sample=%s", self.name, now - sent,
+                                 dwell, (SETTLE_M, SETTLE_RAD), snapshot(p, o, c))
                         break
                 else:
-                    self.anchor = None
+                    candidate = None
         finally:
-            if log:
-                log.close()
+            if planner_log:
+                planner_log.close()
         require(await asyncio.to_thread(self.nav.is_localized), "定位未开启")
         self.check_hold()
         self.phase = "paused"

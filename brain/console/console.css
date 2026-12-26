@@ -21,6 +21,20 @@ canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 .row.plan,.row.tool{--color:#b1acff}
 .row.collision,.row.stop{--color:#ff837b}
 .row.wake{--color:#b3c7ec}
+.row.meaning{--color:var(--mint)}
+#recognition{gap:12px}
+#recognition dl{display:grid;grid-template-columns:max-content 1fr;align-content:center;align-content:safe center;gap:12px 16px;flex:1;min-height:0;overflow:auto;margin:0;line-height:1.55}
+#recognition dt{color:#95bbef}
+#recognition dt:last-of-type{color:var(--mint)}
+#recognition dd{overflow-wrap:anywhere;margin:0}
+#intentSource,#testHint,#recognition small{font-size:13px;color:var(--secondary)}
+#intentSource{background:#202b35;color:#a6cdec;padding:4px 9px;border-radius:6px}
+#recognition small{color:#ffcf8a}
+#testHint{padding:10px 14px;border-radius:9px;background:var(--field);line-height:1.55}
+#unwoken:not(:empty){display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#a8bad5}
+body.mic-test #feed .row{min-height:2.2em}
+body.mic-test #simulation{color:#ffd18a;background:#342b20;border-color:#695536}
+@media(max-width:700px){#recognition{min-height:215px}#recognition dl{max-height:175px}}
 .kv b{max-width:70%;overflow-wrap:anywhere;text-align:right}
 #detailStatus{display:grid;gap:8px}
 #checks{display:grid;gap:12px}

@@ -36,7 +36,7 @@ def _jd(obj):
 
 KIND_LABEL = {"summary": "汇总", "heard": "听到", "plan": "规划", "step": "执行", "result": "结果", "say": "狗说",
               "vision": "看图", "info": "信息", "error": "错误", "stop": "急停",
-              "wake": "唤醒", "tool": "工具"}
+              "wake": "唤醒", "tool": "工具", "meaning": "理解"}
 
 
 class Dashboard:

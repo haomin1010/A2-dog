@@ -25,9 +25,15 @@ class Recorder:
         self.in_motion = lambda: False
         self.meter = (0., 0.)
         self.stage = "starting"
+        self.local = False
+        self.onset = None
+        self.playback_start = lambda: 0.
+        self.cut_for_playback = False
 
     def record(self, stdin_stop: bool = True, verbose: bool = True):
         self.stage = "listening"
+        self.onset = None
+        self.cut_for_playback = False
         cmd = ["arecord", "-D", self.device, "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw", "-q"]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         frames, noise = [], []
@@ -50,7 +56,7 @@ class Recorder:
                 frames.append(data)
                 rms = float(np.sqrt(np.mean(np.frombuffer(data, np.int16).astype(np.float32) ** 2)))
                 self.meter = time.monotonic(), rms
-                elapsed = time.monotonic() - t0
+                elapsed = self.meter[0] - t0
                 peak = max(peak, rms)
                 if adaptive and not started:
                     noise.append(rms)
@@ -71,11 +77,24 @@ class Recorder:
                         if not started:
                             self.stage = "capturing"
                             speech_at = elapsed
+                            self.onset = max(t0, self.meter[0] - loud_chunks * CHUNK / RATE)
+                            if self.local:
+                                # Keep 300 ms of lead-in, not six seconds of room noise.
+                                frames = frames[-(10 + loud_chunks):]
                             quick = self.in_motion()
                         started = True
                 else:
                     loud_chunks = 0
                     silent_chunks += 1
+                # Preserve only the pre-TTS portion for a local retry notice.
+                # Never cut a moving stop phrase at a playback boundary.
+                if self.local and started and not quick and not self.in_motion():
+                    playback = self.playback_start()
+                    if self.onset < playback:
+                        self.cut_for_playback = True
+                        overlap = max(0., self.meter[0] - playback)
+                        del frames[-(int(overlap * RATE / CHUNK) + 1):]
+                        break
                 # Speech may begin during "收到" before the first leg is running.
                 if started and not quick and self.in_motion():
                     quick = True
@@ -90,7 +109,8 @@ class Recorder:
                     else:
                         print("（没听到说话）")
                     return None
-                if elapsed > self.max_s:
+                duration = elapsed - speech_at if self.local and started else elapsed
+                if duration > self.max_s:
                     break
                 if stdin_stop and select.select([sys.stdin], [], [], 0)[0]:
                     sys.stdin.readline()

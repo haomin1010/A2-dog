@@ -2,7 +2,7 @@
 const text=(id,v)=>{const el=$(id);if(el.textContent!==v)el.textContent=v};
 const fmt=v=>Number.isFinite(v)?v.toFixed(2):'—';
 const clock=()=>new Date().toLocaleTimeString('zh-CN',{hour12:false});
-const labels={heard:'指令',say:'回复',plan:'规划',step:'执行',result:'结果',vision:'视觉',info:'系统',error:'异常',stop:'停车',collision:'风险',wake:'唤醒',summary:'汇总',tool:'工具'};
+const labels={heard:'听到',meaning:'理解',say:'回复',plan:'规划',step:'执行',result:'结果',vision:'视觉',info:'系统',error:'异常',stop:'停车',collision:'风险',wake:'唤醒',summary:'汇总',tool:'工具'};
 const events=[], trace=[], marks=[];
 let page='overview',lastState=null,session='',seq=0,player=null,review=false,
     trailKey='',trailActive=false,connTimer,channel='text',layers=true,filter='all',busy=false,
@@ -266,11 +266,12 @@ function voiceStatus(s){
   const stage=!s.listening?'off':v.stage==='error'?'error':guard||v.stage||'listening';
   const labels={off:'未监听',starting:'启动中',waiting:'等待音频',error:'收音异常',
     capturing:'正在收音',transcribing:'正在识别',speaking:'播报中',tail:'回声保护',
-    listening:v.awake?'等待指令':'监听中'};
+    listening:v.local?(v.awake?'可追问 '+v.query_seconds+' 秒':'本地监听'):(v.awake?'等待指令':'监听中')};
   const ready=s.listening&&!['off','error','starting','waiting'].includes(stage);
-  const hint=!ready?'':v.quick?'可直接喊停':guard?'请稍候':v.awake?'已唤醒':'';
+  const hint=!ready?'':v.quick?(s.mic_test?'模拟短停':'可直接喊停'):guard?'请稍候':v.local&&v.awake?'动作需唤醒':v.awake?'已唤醒':'';
   $('listening').dataset.stage=stage;
-  $('listening').title=guard?'按语音播放和回声保护的预计时长显示':'麦克风输入与语音识别状态';
+  $('listening').title=guard?'按语音播放和回声保护的预计时长显示':v.local?
+    '本机转写。请将阿波罗和需求连在一起说。仅显示可追问时允许省略名字查询。':'麦克风输入与语音识别状态';
   text('listenText',labels[stage]||'未监听');
   show('listenHint',!!hint);text('listenHint',hint);
   document.querySelector('.wake').textContent=s.wake_words?.length?'唤醒词「'+s.wake_words.join('、')+'」':'';
@@ -290,12 +291,29 @@ function taskStatus(s,nav,phase){
   text('taskLabel',label);
   text('taskCount',steps.length>1&&i?i+' / '+steps.length:'');
 }
+function recognitionStatus(s){
+  const test=!!s.mic_test, r=s.recognition||{};
+  document.body.classList.toggle('mic-test',test);
+  for(const id of ['manual','chat','emergency'])show(id,!test);
+  show('recognition',test);show('testHint',test);
+  text('unwoken',test&&s.preview_text?'未受理 · 仅本地预览  '+s.preview_text:'');
+  text('rawText',r.heard||'等待你说话…');
+  text('intentText',r.pending?'正在理解…':r.meaning||'—');
+  const cost=r.elapsed===0?'<1':r.elapsed;
+  text('intentSource',r.pending?'大模型判断中':r.source?r.source+' · '+cost+' ms':'等待唤醒');
+  $('intentSource').title='从转写结束到判断完成的时间，不含录音、识别和执行';
+  if(test){
+    text('testNote',s.voice?.awake?'可追问本地只读问题':'每句连说「阿波罗」和需求。'+
+      (s.semantic?'本地未匹配时，仅将唤醒后的这句文字交给大模型。':'当前只用本地规则。'));
+  }
+}
 function renderLive(s){
+  recognitionStatus(s);
   const nav=s.body?.nav||{},signals=s.signals||{}, pose=s.online&&nav.localized?nav.pose:null;
-  const label=s.standby?'主机待机 · 只读':!s.online?(s.can_command?'机载离线':'画面模式'):s.mock?'模拟机':s.mock===false?'机载在线':'旧版连接';
+  const label=s.mic_test?'语音测试 · 只听':s.standby?'主机待机 · 只读':!s.online?(s.can_command?'机载离线':'画面模式'):s.mock?'模拟机':s.mock===false?'机载在线':'旧版连接';
   text('simulation',label);
   $('simulation').classList.toggle('connected',!!(s.online&&s.mock===false));
-  const phase=!s.online?'未连接':s.task?.pending?'控制确认中':({
+  const phase=s.mic_test?'控制已禁用':!s.online?'未连接':s.task?.pending?'控制确认中':({
     paused:'已暂停',cancelled:'已取消续走',running:'导航中',replacing:'换点中'
   })[nav.control]||(s.body.busy?'执行中':({standing:'站立',lying:'趴下'})[s.body.posture]||'待机');
   text('clock',clock());

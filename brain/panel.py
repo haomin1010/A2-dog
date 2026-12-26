@@ -72,9 +72,12 @@ class Panel:
             stage = "waiting"
         protected = self.guard.blocked()
         tail = protected and self.guard.remaining() <= self.guard.tail_s
+        local = bool(getattr(self.recorder, "local", False))
+        remaining = self.window.seconds_left() if local and self.window else 0
         return dict(stage=stage,
+                    local=local, query_seconds=remaining,
                     guard=("tail" if tail else "speaking") if protected else None,
-                    awake=bool(self.window and now < self.window.until),
+                    awake=bool(remaining) if local else bool(self.window and now < self.window.until),
                     quick=bool(getattr(self.recorder, "in_motion", lambda: False)()))
 
     def read(self, known_trail=None):

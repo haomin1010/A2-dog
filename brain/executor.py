@@ -224,6 +224,7 @@ class Executor:
             self.set_current("")
         if self.behaviors and any(n in ("survey","look","find") for n,a in steps):
             await self.behaviors.announce(summary)
+        return status in ("任务完成", "已换目标")
 
     async def _steps(self, steps):
         self.index = 0

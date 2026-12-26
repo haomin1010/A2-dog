@@ -91,6 +91,7 @@
         <button id="seeLog" class="text-button" hidden>查看全部<i data-i="arrow"></i></button>
       </div>
       <div id="feed" tabindex="0" role="log" aria-label="指令和反馈"></div>
+      <div id="testHint" hidden><span id="testNote"></span><span id="unwoken"></span></div>
       <form id="chat" autocomplete="off">
         <div class="choice">
           <button type="button" id="channel" aria-expanded="false" aria-controls="choices"><span id="channelName">文字指令</span><i data-i="down"></i></button>
@@ -106,6 +107,14 @@
       <input id="seek" type="range" min="0" step=".01" aria-label="回放进度">
       <div class="play-row"><button id="play" class="primary">播放</button><select id="rate" aria-label="回放速度"><option value=".5">0.5 ×</option><option value="1">1 ×</option><option value="2" selected>2 ×</option><option value="5">5 ×</option></select></div>
       <div class="jump-row"><button class="wide" id="jumpAlert">下一条 423</button><button class="wide" id="showAll">完整轨迹</button></div>
+    </section>
+    <section class="panel controls" id="recognition" hidden>
+      <div class="heading"><h2><i data-i="wave"></i>本轮识别</h2><span id="intentSource"></span></div>
+      <dl aria-live="polite" aria-atomic="true">
+        <dt>听到</dt><dd id="rawText"></dd>
+        <dt>理解</dt><dd id="intentText"></dd>
+      </dl>
+      <small>仅测试识别，不播报、不执行动作，无法语音停车</small>
     </section>
     <section class="panel controls" id="manual">
       <div class="heading"><h2><i data-i="game"></i>手动控制</h2><button id="keys" class="text-button"><i data-i="keyboard"></i>快捷键</button></div>

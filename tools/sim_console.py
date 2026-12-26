@@ -75,7 +75,16 @@ async def test(data, browser=False):
                                                 in_motion=lambda:True)
             s=await get('/api/state')
             assert s['navigation_run']==1 and s['events'][-1]['where']['run']==0
-            assert s['voice']==dict(stage='capturing',guard=None,awake=True,quick=True)
+            assert s['voice']==dict(stage='capturing',guard=None,awake=True,quick=True,
+                                    local=False,query_seconds=0)
+            from brain.local_voice import QueryWindow
+            dash.panel.recorder.local=True
+            dash.panel.window=QueryWindow(enabled=True)
+            dash.panel.window.replied(0, SimpleNamespace(remaining=lambda:0))
+            voice=(await get('/api/state'))['voice']
+            assert voice['local'] and voice['awake'] and 0 < voice['query_seconds'] <= 10
+            dash.panel.window.disarm()
+            assert not (await get('/api/state'))['voice']['awake']
             dash.panel.recorder.meter=(0,0)
             assert dash.panel.read()['voice']['stage']=='waiting'
             dash.panel.recorder.stage='transcribing'

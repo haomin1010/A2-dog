@@ -23,6 +23,8 @@ from openai import OpenAI
 
 from . import config
 from .asr import Recorder, Transcriber
+from .local_voice import LocalASR, QueryWindow, named_command, route_local
+from .voice_intent import Meaning, POINT, QUESTIONS, draft_for_request, revision, understand
 from .body_client import BodyClient
 from .executor import Executor
 from .device_status import status_answer, status_question
@@ -104,12 +106,16 @@ class MicGuard:
 
     def __init__(self, tail_s: float = 1.5):
         self.tail_s = tail_s
+        self.started = 0.
         self.until = 0.0
         self.last_said = ""
         self.said_at = 0.0
 
     def block(self, seconds: float):
-        self.until = max(self.until, time.monotonic() + max(0.0, seconds))
+        now = time.monotonic()
+        if now >= self.until:
+            self.started = now
+        self.until = max(self.until, now + max(0.0, seconds))
 
     def blocked(self) -> bool:
         return time.monotonic() < self.until
@@ -277,21 +283,57 @@ def wake_thread(loop, queue, recorder, transcriber, wake_words, window, guard):
     def put(item):
         loop.call_soon_threadsafe(queue.put_nowait, item)
 
+    def retry(text=""):
+        # A partial phrase cannot be executed, even if it looks complete.
+        cmd = named_command(text, match_wake) if text and not guard.echo(text) else None
+        print(time.strftime("%H:%M:%S"), "mic overlap=tts action=retry",
+              "named=" + str(cmd is not None), flush=True)
+        put(("mic_retry", cmd))
+
     while True:
         try:
             wav = recorder.record(stdin_stop=False, verbose=False)
             if wav is None:
                 continue
             blocked = guard.blocked()
-            if blocked and not recorder.in_motion():
+            if recorder.local and recorder.onset is None:
+                continue
+            if recorder.local:
+                cut = getattr(recorder, "cut_for_playback", False) is True
+                if (not cut and guard.started <= recorder.onset < guard.until
+                        and not recorder.in_motion()):
+                    print(time.strftime("%H:%M:%S"), "mic ignored=playback_or_tail", flush=True)
+                    continue
+                if cut and guard.started - recorder.onset < .15:
+                    retry()
+                    continue
+            elif blocked and not recorder.in_motion():
                 continue
             asr_start = time.monotonic()
             recorder.stage = "transcribing"
             try:
                 text = transcriber.transcribe(wav).strip()
+            except Exception:
+                if recorder.local and (cut or recorder.onset < guard.started):
+                    retry()
+                raise
             finally:
                 recorder.stage = "listening"
-            print(f"ASR elapsed={time.monotonic()-asr_start:.2f}s", flush=True)
+            print(f"ASR {'local' if recorder.local else 'cloud'} elapsed={time.monotonic()-asr_start:.2f}s", flush=True)
+            if recorder.local:
+                if cut:
+                    retry(text)
+                    continue
+                event = route_local(text, recorder.onset, recorder.in_motion(), guard,
+                                    window, match_wake, short_stop)
+                if recorder.onset < guard.started and not (event and event[0] == "stop_only"):
+                    retry(text)
+                    continue
+                if event:
+                    if event[0] in ("local_wake", "stop_only"):
+                        print(time.strftime("%H:%M:%S"), "heard", text, flush=True)
+                    put(event)
+                continue
         except Exception as e:
             recorder.stage = "error"
             print(f"✗ 监听出错: {e}", flush=True)
@@ -443,12 +485,108 @@ def reply_matches(previous, key, now):
                 and previous["key"][0] in (None, key[0]))
 
 
+def read_query(text, executor, body):
+    """Only deterministic questions. Nothing here can submit an action."""
+    cmd = re.sub(r"[，,。.!！?？、：:\s]", "", text)
+    if status_question(text) and not is_stop(text):
+        return "status", None
+    if re.fullmatch(r"(?:麻烦你?|请你?)?(?:告诉我|汇报一下|说说|查一下|查询一下)?"
+                    r"(?:你)?(?:现在|目前|当前)?的?任务进度(?:如何|怎么样|到哪了)?(?:了|呢|吧)?", cmd):
+        return "progress", executor.progress()
+    if cmd in ("进度", "任务进度", "查询任务进度", "当前任务", "现在到哪了",
+               "你现在执行到哪里了", "执行到哪了", "执行到哪里了", "现在执行到哪一步了",
+               "你在做什么", "现在在做什么", "还剩几步"):
+        return "progress", executor.progress()
+    if re.fullmatch(r"(?:你|机器狗)?(?:现在|当前)?(?:电量|电池电量|还有多少电|还剩多少电|电量还剩多少|电量是多少)(?:呢|了)?", cmd):
+        from .device_status import online
+        battery = (getattr(body, "display", None) or {}).get("battery")
+        if (not online(body) or not isinstance(battery, (list, tuple)) or len(battery) != 2
+                or not all(isinstance(v, (int,float)) and 0 <= v <= 100 for v in battery)):
+            return "battery", "电量数据暂未确认"
+        return "battery", f"两块电池分别剩余百分之{battery[0]:g}和百分之{battery[1]:g}"
+    if cmd in ("汇报上次任务","上次任务结果","汇总结果","汇报结果","刚才哪个点人更多","上次统计结果"):
+        return "memory", executor.memory.last or "还没有已记录的组合任务"
+    answer = executor.memory.query(cmd)
+    if answer is not None:
+        return "memory", answer
+    return None
+
+
 def reverse_command(cmd):
     return bool(re.fullmatch(r"(?:请|开始|请开始)?(?:逆向|反向|逆序|倒序|反过来|反着)"
                              r"(?:巡航|巡检|巡回)(?:一圈|1圈)?(?:吧)?", cmd))
 
 
+def local_meaning(text, query):
+    """Shared by the live local-wake loop and the disconnected rehearsal.
+
+    A direct result keeps the original utterance and all existing validation.
+    None means that the named request needs semantic disambiguation.
+    """
+    cmd = re.sub(r"[，,。.!！?？、：:\s]", "", text)
+    if not cmd:
+        return Meaning("clarify", "只听到名字，请把阿波罗和指令连在一起说")
+    if short_stop(text) or patrol_stop_requested(text):
+        return Meaning("direct", "请求停车" if short_stop(text) else "停止巡航")
+    if not is_stop(text) and (edit := revision(text)):
+        return edit
+    if re.fullmatch(r"(?:你|任务|机器狗)?(?:目前|现在)?(?:是不是|是否|已经|还在)?"
+                    r"(?:暂停|暂停中|停稳|停下|停下来|停止|停)(?:了|着)?(?:吗|没有|没|了吗)", cmd):
+        return Meaning("query", *QUESTIONS["status"])
+    if query:
+        key = query[0]
+        if key == "memory":
+            label = ("查询今天已结束的组合任务次数" if "今天" in cmd else
+                     "查询上次任务失败原因" if "失败" in cmd or "中止" in cmd else
+                     "查询点位人数记录" if "号点" in cmd else QUESTIONS["last"][0])
+        else:
+            label = QUESTIONS[key][0]
+        return Meaning("query", label, text)
+    intent = leg_intent(text)
+    if intent:
+        label = {"resume":"恢复任务", "cancel":"取消任务", "release":"终止导航"}[intent["action"]]
+        return Meaning("direct", label + (intent.get("place") or ""))
+    loc = location_intent(text)
+    if loc and loc[0] != "reject":
+        action, point = loc
+        label = {"query":"核对当前位置", "seed":"原地初始化定位", "reply":"答复定位点号",
+                 "release_location":"解除定位", "request":"请求开启定位"}[action]
+        return Meaning("direct", label + (" · "+point if point else ""))
+    if cmd.startswith(("修改后续", "更改后续", "确认修改", "放弃修改")) or cmd == "确认执行":
+        return Meaning("direct", "任务计划 · "+cmd)
+    if reverse_command(cmd):
+        return Meaning("direct", "逆向巡航")
+    if patrol_requested(text):
+        return Meaning("direct", "正向巡航一圈")
+    if point := numbered_destination(text):
+        return Meaning("direct", "前往"+point)
+    if mentions_numbered_place(text) or re.search("巡航|巡回|巡检", cmd):
+        places = [numbered_place(hit) for hit in POINT.findall(cmd)]
+        try:
+            steps = route_plan(text, places)
+        except ValueError:
+            if eligible_proposal(text, places):
+                return Meaning("direct", "组合任务，需生成计划后确认")
+        else:
+            return Meaning("direct", " → ".join(describe(n, a) for n, a in steps))
+    if is_stop(text):
+        return Meaning("direct", "请求停车")
+    if re.match(r"^(?:请你|请|帮我|麻烦你)?(?:站起|起来|趴下|卧下|坐下|起立|向?[左右]转|"
+                r"转[个一]|原地转|前进|后退|向[前后左右]走|往[前后左右]走|找一下|寻找|播报|说一句)", cmd):
+        return Meaning("direct", "动作请求，交给技能规划器核对")
+    return None
+
+
 async def amain(args):
+    local = getattr(args, "local_wake", False)
+    queries = getattr(args, "local_queries", False)
+    review_routes = getattr(args, "review_voice_routes", False)
+    if review_routes and not local:
+        sys.exit("--review-voice-routes 需要 --wake --local-wake")
+    if queries and not local:
+        sys.exit("--local-queries 需要 --wake --local-wake")
+    if local and (args.no_mic or not args.wake or args.wake_words or args.followup):
+        sys.exit("--local-wake 仅支持 --wake、默认阿波罗与内置追问规则，不能混用其他监听选项")
     if not config.DASHSCOPE_API_KEY:
         sys.exit("没有找到 DASHSCOPE_API_KEY（放到项目根目录 .env 里）")
     client = OpenAI(api_key=config.DASHSCOPE_API_KEY, base_url=config.DASHSCOPE_BASE_URL, timeout=20)
@@ -458,7 +596,12 @@ async def amain(args):
     guard = MicGuard()          # 必须在使用前创建（Behaviors 要用）
     recorder = (None if args.no_mic else
                 Recorder(args.mic, silence_s=args.silence, max_s=args.max_record))
-    transcriber = Transcriber(client, config.ASR_MODEL)
+    if local:
+        recorder.local = True
+        recorder.playback_start = lambda: guard.started
+        transcriber = LocalASR()  # fail before connecting, never switch to cloud ASR
+    else:
+        transcriber = Transcriber(client, config.ASR_MODEL)
 
     video = None
     if args.video != "off":
@@ -470,7 +613,11 @@ async def amain(args):
         dash = Dashboard(video)
         await dash.start(args.bind, args.dash_port)
         print(f"演示大屏 http://{args.bind}:{args.dash_port}（视频：{args.video}）")
-    report = dash.emit if dash else (lambda kind, text: None)
+    def report(kind, text, **extra):
+        if local and kind in ("meaning", "plan", "summary", "result", "error"):
+            print(time.strftime("%H:%M:%S"), kind, text, flush=True)
+        if dash:
+            dash.emit(kind, text, **extra)
 
     body = BodyClient(args.host, args.port, token=config.BODY_TOKEN)
     body.want_display = dash is not None
@@ -513,9 +660,11 @@ async def amain(args):
                 await asyncio.sleep(0.2)
         asyncio.create_task(sync_state())
         report("info", f"已连接 body {args.host}:{args.port}")
+        if review_routes:
+            report("info", "机载实控 · 语音点位路线先核对，可说「阿波罗，撤销计划」。其他控制仍有效。")
     await asyncio.sleep(0.5)
     print(f"已连接 body {args.host}:{args.port}，狗当前{POSTURE_CN.get(body.state.get('posture'), '状态未知')}")
-    print(f"大模型 {args.model} / 语音识别 {config.ASR_MODEL}")
+    print(f"大模型 {args.model} / 语音识别 {'本地 SenseVoice' if local else config.ASR_MODEL}")
     print("回车=说话  直接打字=文字指令  /stop  /damp  /state  /q" if recorder else
           "打字下指令  /stop  /damp  /state  /q")
 
@@ -523,7 +672,7 @@ async def amain(args):
     if dash:
         dash.on_command = lambda t: queue.put_nowait(("text", t))
     loop = asyncio.get_running_loop()
-    window = WakeWindow()
+    window = QueryWindow(enabled=queries) if local else WakeWindow()
     if args.wake and recorder is not None:
         words = [w.strip() for w in (args.wake_words or "").split(",") if w.strip()] or WAKE_WORDS_DEFAULT
         if dash:
@@ -545,7 +694,7 @@ async def amain(args):
     control_job = None
     progress_speech = None
 
-    async def control(intent, token):
+    async def control(intent, token, ticket=None):
         action = intent["action"]
         ok = False
         try:
@@ -572,10 +721,12 @@ async def amain(args):
                     msg += "，机载连接中断，请立即接管"
             report("result" if ok else "error", msg)
             print(msg, flush=True)
+            if ok and ticket is not None and action == "pause":
+                window.replied(ticket, guard)
         finally:
             executor.end_control(token, intent, ok)
 
-    async def report_status():
+    async def report_status(ticket=None):
         # RPC results can precede the heartbeat with the new controller state.
         # Only this background query waits. A stop cancels it in the input loop.
         stamp = body.pong_at
@@ -591,6 +742,13 @@ async def amain(args):
         print("设备状态", answer, flush=True)
         if not guard.blocked():
             await behaviors.announce(answer)
+        if ticket is not None:
+            window.replied(ticket, guard)
+
+    async def speak_query(answer, ticket):
+        await behaviors.announce(answer)
+        if ticket is not None:
+            window.replied(ticket, guard)
 
     async def cancel_job():
         nonlocal job
@@ -602,7 +760,7 @@ async def amain(args):
     seed = None
     seeding = None
 
-    async def check_here(action, point, key):
+    async def check_here(action, point, key, ticket=None):
         nonlocal seed
         tool = {"seed": "initialize_node", "release_location": "release_location"}.get(action, "verify_node")
         try:
@@ -625,10 +783,23 @@ async def amain(args):
             ok, msg = False, "定位回执异常，未确认"
         report("result" if ok else "error", msg)
         await behaviors.announce(msg)
+        if ok and ticket is not None:
+            window.replied(ticket, guard)
 
     proposal = None
 
-    async def propose(text):
+    def map_key(nav):
+        return (nav.get("topology"), nav.get("configured_map"),
+                (getattr(body, "display", None) or {}).get("layout_id"))
+
+    def announce_preview(msg):
+        nonlocal progress_speech
+        if not guard.blocked() and not recorder.in_motion():
+            if progress_speech and not progress_speech.done():
+                progress_speech.cancel()
+            progress_speech = asyncio.create_task(behaviors.announce(msg))
+
+    async def propose(text, generation=None):
         nonlocal proposal
         nav = body.state.get("nav") or {}
         try:
@@ -637,19 +808,24 @@ async def amain(args):
         except Exception:
             report("error", "未得到可验证的完整计划，请重新描述，未执行")
             return
+        if generation is not None and generation != window.version:
+            return
         preview = " → ".join(describe(n,a) for n,a in steps)
         report("plan", "待确认 " + preview)
         await behaviors.announce("请核对大屏计划，确认后说唤醒词加确认执行")
-        proposal = (steps, time.monotonic(), nav.get("topology"))
+        if generation is None or generation == window.version:
+            proposal = (steps, time.monotonic(), map_key(nav))
 
-    async def handle(text, route=None):
+    async def handle(text, route=None, ticket=None, question_tool=None):
         nav = body.state.get("nav") or {}
         places = nav.get("places") or []
         aliases = {"前门": "10号点", "后门": "18号点"} if (
             nav.get("topology") == "from_lab2" and nav.get("configured_map") == "lab2"
         ) else None
         point = numbered_destination(text, aliases)
-        if route is not None:
+        if question_tool in ("look", "chat"):
+            steps, reply, dt = [(question_tool, {"question": text})], "", 0.0
+        elif route is not None:
             steps, reply, dt = route, "", 0.0
         elif point is not None:
             target = match_place(point, places)
@@ -697,7 +873,11 @@ async def amain(args):
         if len(steps) >= 2 and steps[0][0] not in ("speak",) and not any(n == "find" for n, _ in steps[:1]):
             await behaviors.announce("收到")
         await executor.start(steps, route=route is not None)
+        submitted = executor.task
         await executor.wait()
+        if (ticket is not None and submitted and submitted.done() and not submitted.cancelled()
+                and submitted.exception() is None and submitted.result()):
+            window.replied(ticket, guard)
         if any(n == "chat" for n, _ in steps) and args.followup:
             ok = window.renew(CHAT_FOLLOWUP_S,
                               max_rounds=CHAT_MAX_ROUNDS,
@@ -706,9 +886,155 @@ async def amain(args):
                 report("info", "连续对话已达上限，需要重新说唤醒词")
                 print("🔒 连续对话已达上限，窗口关闭", flush=True)
 
+    semantic_job = None
+
+    async def classify_named(original, generation):
+        meaning = await understand(client, args.model, original)
+        queue.put_nowait(("semantic", (generation, original, meaning)))
+
+    def answer_local(query, ticket):
+        nonlocal progress_speech
+        if progress_speech and not progress_speech.done():
+            progress_speech.cancel()
+        if query[0] == "status":
+            progress_speech = asyncio.create_task(report_status(ticket))
+        else:
+            report("summary", query[1])
+            if not guard.blocked() and not recorder.in_motion():
+                progress_speech = asyncio.create_task(speak_query(query[1], ticket))
+            else:
+                window.replied(ticket, guard)
+
     try:
         while True:
             kind, text = await queue.get()
+            ticket = None
+            heard = False
+            if local:
+                if kind == "mic_retry":
+                    # Display-only. Do not queue, execute or send the fragment to a model.
+                    if text is not None:
+                        window.disarm()
+                        proposal = seed = None
+                        report("heard", "阿波罗，" + text + "（可能不完整）")
+                    report("info", "收音与播报重叠，本段未执行。等恢复监听后请重新说完整指令")
+                    continue
+                # A remote classification never owns the command loop. In particular
+                # it cannot delay a stop or resurrect a proposal after another input.
+                if kind != "semantic" and semantic_job and not semantic_job.done():
+                    semantic_job.cancel()
+                if kind == "end_queries":
+                    window.disarm()
+                    report("info", "已退出追问，任务保持原状")
+                    continue
+                if kind == "local_query":
+                    # Never allow an unaddressed follow-up into the action router,
+                    # including slash commands, proposals, localization or a planner.
+                    query = read_query(text, executor, body)
+                    if query is None:
+                        continue
+                    ticket = window.disarm()
+                    report("heard", text)
+                    answer_local(query, ticket)
+                    continue
+                if kind in ("local_wake", "semantic"):
+                    if kind == "semantic":
+                        ticket, text, meaning = text
+                        if ticket != window.version or not body.connected:
+                            continue
+                    else:
+                        ticket = window.disarm()
+                        report("heard", "阿波罗" + ("，" + text if text else ""))
+                        if not text and queries:
+                            window.replied(ticket, guard)
+                            report("info", "可追问状态、进度或结果。动作请连说阿波罗和指令")
+                            continue
+                        meaning = local_meaning(text, read_query(text, executor, body))
+                        if meaning is None:
+                            proposal = None
+                            seed = None
+                            report("info", "正在判断这句话的意思")
+                            semantic_job = asyncio.create_task(classify_named(text, ticket))
+                            continue
+                    report("meaning", meaning.label + " · " + meaning.source)
+                    if meaning.kind == "withdraw":
+                        valid = proposal and time.monotonic() - proposal[1] <= 30
+                        proposal = seed = None
+                        msg = "已撤销待确认计划" if valid else "没有待确认的计划"
+                        if executor.running or (body.state.get("nav") or {}).get("busy"):
+                            msg += "，原任务不变，要停车请直接喊停"
+                        report("result", msg)
+                        announce_preview(msg)
+                        continue
+                    if meaning.kind == "clarify":
+                        proposal = seed = None
+                        announce_preview(meaning.label)
+                        continue
+                    if meaning.kind == "query":
+                        # Dispatch only to the same deterministic readers as a literal
+                        # question, even for a malicious or delayed model response.
+                        answer = read_query(meaning.query, executor, body)
+                        if not answer:
+                            report("error", "无法核对查询类型，未执行")
+                            continue
+                        answer_local(answer, ticket)
+                        continue
+                    # In a supervised correction rehearsal the speaker may pause
+                    # long enough for the *first half* to become a separate utterance.
+                    # Hold an otherwise valid voice route as a proposal as well.
+                    nav = body.state.get("nav") or {}
+                    review_steps = None
+                    if review_routes and meaning.kind == "direct" and not leg_intent(text):
+                        places = nav.get("places") or []
+                        explicit = numbered_destination(text)
+                        if reverse_command(re.sub(r"[，,。.!！?？、\s]", "", text)):
+                            if not nav.get("reverse_ready"):
+                                proposal = None
+                                report("error", "地图缺少反向闭环，未启动巡航")
+                                continue
+                            review_steps = [("reverse_patrol", {})]
+                        elif explicit and explicit in places:
+                            review_steps = [("go_to", {"place": explicit})]
+                        elif patrol_requested(text):
+                            review_steps = [("patrol", {})]
+                        elif mentions_numbered_place(text) or re.search("巡航|巡回|巡检", text):
+                            try:
+                                review_steps = route_plan(text, places)
+                            except ValueError:
+                                pass  # original path checks seed, stop, edit or a complex proposal
+                    if meaning.kind in ("draft", "look", "chat") or review_steps:
+                        proposal = seed = None
+                        if (executor.running or (job and not job.done()) or body.state.get("busy")
+                                or nav.get("busy") or nav.get("control") not in (None, "idle")
+                                or executor.control_pending):
+                            report("info", "任务处理中，未切换任务")
+                            continue
+                        if meaning.kind == "draft" or review_steps:
+                            steps = review_steps or draft_for_request(text, nav.get("places") or [])
+                            if (not steps or map_key(nav)[:2] != ("lab_empty0", "lab_empty")
+                                    or nav.get("stop_unconfirmed") or nav.get("held_unfinished")
+                                    or nav.get("control") != "idle" or not executor.ready()):
+                                msg = ("定位未就绪，未生成可执行计划" if not nav.get("localized")
+                                       else "请先核对站姿、地图和点号，未执行")
+                                report("error", msg)
+                                announce_preview(msg)
+                                continue
+                            proposal = (steps, time.monotonic(), map_key(nav))
+                            preview = " → ".join(describe(n, a) for n, a in steps)
+                            report("plan", "待确认 " + preview + " · 30 秒内说「阿波罗，确认执行」或「阿波罗，撤销计划」")
+                            msg = ("目标是"+steps[0][1]["place"] if len(steps)==1 and steps[0][0]=="go_to"
+                                   else "请核对大屏计划")
+                            announce_preview(msg+"，等待确认")
+                        else:
+                            job = asyncio.create_task(handle(text, ticket=ticket, question_tool=meaning.kind))
+                        continue
+                    if meaning.kind != "direct" or kind == "semantic":
+                        continue
+                    kind, heard = "voice", True
+                else:
+                    version = window.disarm()
+                    if kind == "stop_only":
+                        ticket = version
             if kind == "eof" or text in ("/q", "/quit"):
                 if (body.state.get("nav") or {}).get("control"):
                     await cancel_job()
@@ -736,7 +1062,8 @@ async def amain(args):
                 continue
             if kind == "text":
                 print(f"⌨  「{text}」")
-            report("heard", text)
+            if not heard:
+                report("heard", text)
             if kind == "stop_only":
                 if ((body.state.get("nav") or {}).get("control") not in ("running", "replacing")
                         and not (executor.running and executor.route)):
@@ -756,7 +1083,7 @@ async def amain(args):
             idle = not executor.running and not (job and not job.done()) and not body.state.get("busy")
             if status_question(text) and not is_stop(text):
                 # Independent speech task. A new stop must never wait for this response.
-                progress_speech = asyncio.create_task(report_status())
+                progress_speech = asyncio.create_task(report_status(ticket))
                 continue
             previous_seed, seed = seed, None
             if seeding and not seeding.done() and not is_stop(text) and text != "/stop":
@@ -794,7 +1121,7 @@ async def amain(args):
                         action = "seed"
                     report("info", "正在核对停稳状态并解除定位" if action == "release_location"
                            else f"核实{point or '当前位置'}，仅原地操作")
-                    seeding = job = asyncio.create_task(check_here(action, point, key))
+                    seeding = job = asyncio.create_task(check_here(action, point, key, ticket))
                     continue
                 report("info", msg)
                 job = asyncio.create_task(behaviors.announce(msg))
@@ -830,29 +1157,27 @@ async def amain(args):
                         job = asyncio.create_task(behaviors.announce("定位已关闭，没有可修改的任务"))
                 continue
             # Read-only queries never preempt motion, call the planner or consume a proposal.
-            progress = cmd in ("进度", "任务进度", "查询任务进度", "当前任务", "现在到哪了",
-                               "你现在执行到哪里了", "执行到哪了", "执行到哪里了", "现在执行到哪一步了",
-                               "你在做什么", "现在在做什么", "还剩几步")
-            answer = executor.progress() if progress else executor.memory.query(cmd)
-            if answer is not None:
+            query = read_query(text, executor, body)
+            if query and query[0] != "status":
+                progress, answer = query[0] == "progress", query[1]
                 report("summary", answer)
                 if idle:
-                    job = asyncio.create_task(behaviors.announce(answer))
+                    job = asyncio.create_task(speak_query(answer, ticket))
                 elif (progress and current_nav.get("control") == "paused"
                       and not executor.control_pending and not guard.blocked()):
-                    progress_speech = asyncio.create_task(behaviors.announce(answer))
-                continue
-            if cmd in ("汇报上次任务","上次任务结果","汇总结果","汇报结果","刚才哪个点人更多","上次统计结果"):
-                summary = executor.memory.last or "还没有已记录的组合任务"
-                report("summary", summary)
-                if idle:
-                    job = asyncio.create_task(behaviors.announce(summary))
+                    progress_speech = asyncio.create_task(speak_query(answer, ticket))
+                elif ticket is not None:
+                    window.replied(ticket, guard)
                 continue
             candidate, proposal = proposal, None
             if cmd == "确认执行":
                 if (not candidate or not idle or time.monotonic()-candidate[1]>30
-                        or current_nav.get("topology")!=candidate[2] or current_nav.get("control")!="idle"
-                        or not executor.ready()):
+                        or map_key(current_nav)!=candidate[2] or current_nav.get("control")!="idle"
+                        or current_nav.get("stop_unconfirmed") or current_nav.get("held_unfinished")
+                        or current_nav.get("busy") or executor.control_pending or not executor.ready()
+                        or (any(n=="reverse_patrol" for n,_ in candidate[0]) and not current_nav.get("reverse_ready"))
+                        or any(a.get("place") not in (current_nav.get("places") or [])
+                               for n,a in candidate[0] if n=="go_to")):
                     report("error","没有有效的待确认计划")
                     continue
                 route = candidate[0]
@@ -868,7 +1193,7 @@ async def amain(args):
                 except ValueError as exc:
                     if idle and eligible_proposal(text, current_nav.get("places") or []):
                         report("info", "正在解析复杂指令，核对计划前不会执行")
-                        job = asyncio.create_task(propose(text))
+                        job = asyncio.create_task(propose(text, window.version if local else None))
                     else:
                         report("error", str(exc))
                     continue
@@ -900,7 +1225,7 @@ async def amain(args):
                 pending_action = intent["action"]
                 report("info", {"pause": "正在停车", "cancel": "正在取消", "resume": "正在核对原任务",
                                 "replace": "正在核对新目标", "release": "正在终止导航"}[pending_action])
-                control_job = asyncio.create_task(control(intent, executor.begin_control()))
+                control_job = asyncio.create_task(control(intent, executor.begin_control(), ticket))
                 continue
             if intent and intent["action"] == "cancel" and executor.running and executor.route:
                 await cancel_job()
@@ -926,8 +1251,11 @@ async def amain(args):
                 report("info", "组合任务执行中，请先停车再下达新指令")
                 continue
             await cancel_job()  # 新指令优先
-            job = asyncio.create_task(handle(text, route))
+            job = asyncio.create_task(handle(text, route, ticket))
     finally:
+        if semantic_job and not semantic_job.done():
+            semantic_job.cancel()
+            await asyncio.gather(semantic_job, return_exceptions=True)
         if progress_speech and not progress_speech.done():
             progress_speech.cancel()
             await asyncio.gather(progress_speech, return_exceptions=True)
@@ -965,6 +1293,12 @@ def main():
                     help="常驻监听：听到唤醒词后才接收指令（默认关闭，按回车说话）")
     ap.add_argument("--wake-words", default="",
                     help="唤醒词，逗号分隔（默认：阿波罗）")
+    ap.add_argument("--local-wake", action="store_true",
+                    help="配合 --wake，本机转写，每句唤醒，运动中允许短停")
+    ap.add_argument("--local-queries", action="store_true",
+                    help="仅配合 --local-wake，额外开启 10 秒本地只读追问")
+    ap.add_argument("--review-voice-routes", action="store_true",
+                    help="原地改口验收用，明确的语音点位路线也先出待确认计划")
     args = ap.parse_args()
     args.host = args.host or config.NETWORKS[args.net]
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(name)s %(levelname)s %(message)s",
