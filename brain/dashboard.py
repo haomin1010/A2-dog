@@ -7,12 +7,14 @@
     python -m brain.main --dashboard
 
 在自己电脑上看（经跳板机端口转发）：
-    ssh -J jd_10002 -p 2222 -L 8080:localhost:8080 wanxi@localhost
+    ssh -NT -L 127.0.0.1:8080:127.0.0.1:8080 demo-host
     浏览器打开 http://localhost:8080
 
 默认只监听 127.0.0.1（画面里有人，避免实验室网内其他人直接访问）；需要时 --bind 0.0.0.0。
 """
 import argparse
+import secrets
+from pathlib import Path
 import asyncio
 import collections
 import json
@@ -23,11 +25,18 @@ import time
 from aiohttp import web
 
 from .video import VideoSource
+from .panel import FILES, UI, cloud_layer, matching_map
 
 log = logging.getLogger("dashboard")
 
-KIND_LABEL = {"heard": "听到", "plan": "规划", "step": "执行", "result": "结果", "say": "狗说",
-              "vision": "看图", "info": "信息", "error": "错误", "stop": "急停"}
+def _jd(obj):
+    """带中文的 JSON 响应。"""
+    return json.dumps(obj, ensure_ascii=False)
+
+
+KIND_LABEL = {"summary": "汇总", "heard": "听到", "plan": "规划", "step": "执行", "result": "结果", "say": "狗说",
+              "vision": "看图", "info": "信息", "error": "错误", "stop": "急停",
+              "wake": "唤醒", "tool": "工具"}
 
 
 class Dashboard:
@@ -41,14 +50,22 @@ class Dashboard:
         self._boxes = []          # [{"box": [x1,y1,x2,y2] 归一化 0~1, "label": str}]
         self._boxes_until = 0.0
         self.body_state = {}
+        self.panel = None
+        self.replay = None
+        self.session = secrets.token_hex(16)
         self.current = ""         # 当前在做什么（大字显示）
+        self.on_command = None    # callable(text: str)，由 main.py 注入
+        self.on_look = None       # callable(q: str) -> (answer, targets)
+        self.wake_words = []
+        self.listening = False    # 是否在常驻监听（--wake）
+        self.speaking = False     # 是否正在播报（此时麦克风被屏蔽）
 
     # ---------------- 给 brain 调用的接口（线程安全） ----------------
-    def emit(self, kind: str, text: str):
+    def emit(self, kind: str, text: str, *, where=None):
         with self._lock:
             self._seq += 1
             self._events.append({"seq": self._seq, "t": time.strftime("%H:%M:%S"), "kind": kind,
-                                 "label": KIND_LABEL.get(kind, kind), "text": text})
+                                 "label": KIND_LABEL.get(kind, kind), "text": text, "where": where})
 
     def set_current(self, text: str):
         self.current = text
@@ -84,7 +101,28 @@ class Dashboard:
 
     # ---------------- HTTP ----------------
     async def _index(self, request):
-        return web.Response(text=PAGE, content_type="text/html")
+        return web.FileResponse(UI / "index.html", headers={"Cache-Control":"no-store",
+                                "X-Frame-Options":"DENY","Referrer-Policy":"no-referrer"})
+
+    async def _file(self, request):
+        path = FILES.get(request.match_info['name'])
+        if not path or not path.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(path, headers={"Cache-Control":"no-cache"})
+
+    async def _map(self, request):
+        meta = matching_map(self.panel.body) if self.panel else None
+        if self.replay:
+            meta = self.replay["layout"]
+        if not meta or request.query.get('id') != meta['id']:
+            raise web.HTTPConflict(text="地图未同步")
+        points = await asyncio.to_thread(cloud_layer, meta)
+        return web.json_response(dict(meta, points=points), dumps=_jd, headers={"Cache-Control":"no-store"})
+
+    async def _replay(self, request):
+        if self.replay is None:
+            raise web.HTTPNotFound()
+        return web.json_response(self.replay, dumps=_jd, headers={"Cache-Control":"no-store"})
 
     async def _stream(self, request):
         resp = web.StreamResponse(headers={
@@ -110,21 +148,96 @@ class Dashboard:
         return web.Response(body=jpg, content_type="image/jpeg")
 
     async def _state(self, request):
-        since = int(request.query.get("since", 0))
+        try:
+            since = int(request.query.get("since", 0))
+        except ValueError:
+            raise web.HTTPBadRequest()
+        if request.query.get("session", self.session) != self.session:
+            since = 0
         with self._lock:
             events = [e for e in self._events if e["seq"] > since]
             boxes = self._boxes if time.monotonic() < self._boxes_until else []
+        known = request.query.get("trail") if request.query.get("session") == self.session else None
+        snapshot = self.panel.read(known) if self.panel else {}
+        if self.replay:
+            snapshot["layout_id"] = self.replay["layout"]["id"]
         return web.json_response({
             "events": events, "current": self.current, "boxes": boxes,
             "video": self.video.status() if self.video else None, "body": self.body_state,
-        }, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+            "wake_words": self.wake_words,
+            "listening": self.listening, "speaking": self.speaking,
+            "session": self.session, "replay": self.replay is not None,
+            "standby": self.replay is None and self.panel is None and not self.video and not self.on_command,
+            "can_command": self.on_command is not None and self.replay is None,
+            "can_look": self.on_look is not None and self.replay is None,
+            "robot_image": FILES["robot.png"].is_file(), **snapshot,
+        }, dumps=_jd, headers={"Cache-Control":"no-store"})
+
+    def _guard(self, request):
+        if self.replay is not None:
+            raise web.HTTPForbidden(text="历史回放只读")
+        if request.content_type != 'application/json':
+            raise web.HTTPUnsupportedMediaType()
+        if request.headers.get("Origin") not in (None, f"{request.scheme}://{request.host}"):
+            raise web.HTTPForbidden(text="来源不一致")
+        if request.headers.get("X-A2-Session", self.session) != self.session:
+            raise web.HTTPConflict(text="页面已过期，请刷新")
+
+    async def _cmd(self, request):
+        self._guard(request)
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "msg": "JSON 解析失败"}, status=400)
+        text = data.get("text") if isinstance(data, dict) else None
+        text = text.strip() if isinstance(text, str) else ""
+        if len(text) > 180 or text in ("/q", "/quit"):
+            return web.json_response({"ok":False, "msg":"不支持此网页指令"}, status=400)
+        if self.panel and text not in ("/stop","/damp"):
+            status = self.panel.read()
+            if not status["online"]:
+                raise web.HTTPConflict(text="机载心跳超时，指令未发送")
+            if "layout_id" in data and data["layout_id"] != status["layout_id"]:
+                raise web.HTTPConflict(text="地图已改变，未提交指令")
+        if not text:
+            return web.json_response({"ok": False, "msg": "命令为空"}, status=400)
+        if self.on_command is None:
+            return web.json_response({"ok": False, "msg": "未接入指令通道"}, status=503)
+        self.on_command(text)
+        return web.json_response({"ok": True, "queued":True})
+
+    async def _look(self, request):
+        self._guard(request)
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+        if not isinstance(data, dict):
+            raise web.HTTPBadRequest()
+        q = str(data.get("q") or "前面有什么？").strip()[:240]
+        if self.on_look is None:
+            return web.json_response({"ok": False, "msg": "视觉未接入"},
+                                     status=503, dumps=_jd)
+        try:
+            answer, targets = await asyncio.to_thread(self.on_look, q)
+        except Exception as e:
+            return web.json_response({"ok": False, "msg": str(e)}, status=500, dumps=_jd)
+        self.emit("vision", answer)
+        if targets:
+            self.show_boxes([{"box": t.box, "label": t.label} for t in targets])
+        return web.json_response({"ok": True, "answer": answer}, dumps=_jd)
 
     def app(self):
         a = web.Application()
         a.router.add_get("/", self._index)
+        a.router.add_get("/ui/{name}", self._file)
+        a.router.add_get("/api/map", self._map)
+        a.router.add_get("/api/replay", self._replay)
         a.router.add_get("/stream", self._stream)
         a.router.add_get("/snap.jpg", self._snap)
         a.router.add_get("/api/state", self._state)
+        a.router.add_post("/api/cmd", self._cmd)
+        a.router.add_post("/api/look", self._look)
         return a
 
     async def start(self, host: str = "127.0.0.1", port: int = 8080):
@@ -135,62 +248,15 @@ class Dashboard:
         return runner
 
 
-PAGE = r"""<!doctype html>
-<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>A2 机器狗</title>
-<style>
-:root{--bg:#f4f5f7;--card:#fff;--fg:#1f2a44;--sub:#6b7280;--red:#c8161e;--line:#e5e7eb}
-@media (prefers-color-scheme:dark){:root{--bg:#111418;--card:#1b2027;--fg:#e6e9ef;--sub:#9aa3b2;--line:#2b313a}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif}
-header{display:flex;align-items:center;gap:12px;padding:10px 18px;background:var(--red);color:#fff}
-header h1{font-size:18px;margin:0}header .st{margin-left:auto;font-size:13px;opacity:.9}
-main{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:14px;padding:14px}
-@media (max-width:900px){main{grid-template-columns:1fr}}
-.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
-#cam{width:100%;border-radius:8px;background:#000;aspect-ratio:16/9;object-fit:contain;display:block}
-#current{font-size:22px;font-weight:600;margin:10px 2px 0;min-height:33px}
-#boxes{margin:6px 2px 0;color:var(--sub);font-size:14px}
-h2{font-size:14px;color:var(--sub);margin:0 0 8px;font-weight:500}
-#log{height:calc(100vh - 230px);min-height:300px;overflow-y:auto;font-size:14px}
-.ev{padding:6px 0;border-bottom:1px solid var(--line);display:flex;gap:8px}
-.ev .t{color:var(--sub);font-size:12px;min-width:58px;padding-top:2px}
-.tag{font-size:12px;border-radius:4px;padding:1px 6px;height:20px;white-space:nowrap;color:#fff;background:#6b7280}
-.k-heard .tag{background:#4472c4}.k-plan .tag{background:#7c3aed}.k-say .tag{background:#ed7d31}
-.k-vision .tag{background:#0f766e}.k-result .tag{background:#70ad47}.k-error .tag,.k-stop .tag{background:var(--red)}
-#body{font-size:13px;color:var(--sub);margin-top:10px;word-break:break-all}
-</style></head><body>
-<header><h1>A2 机器狗 · 演示大屏</h1><span class="st" id="vst">视频：连接中…</span></header>
-<main>
- <section class="card">
-  <img id="cam" src="/stream" alt="狗眼画面">
-  <div id="current"></div><div id="boxes"></div>
- </section>
- <section class="card"><h2>过程</h2><div id="log"></div><div id="body"></div></section>
-</main>
-<script>
-let since=0;const log=document.getElementById('log');
-async function tick(){
- try{
-  const r=await fetch('/api/state?since='+since);const s=await r.json();
-  for(const e of s.events){since=e.seq;const d=document.createElement('div');d.className='ev k-'+e.kind;
-   d.innerHTML='<span class="t"></span><span class="tag"></span><span class="x"></span>';
-   d.querySelector('.t').textContent=e.t;d.querySelector('.tag').textContent=e.label;d.querySelector('.x').textContent=e.text;
-   log.appendChild(d);log.scrollTop=log.scrollHeight;}
-  document.getElementById('current').textContent=s.current||'';
-  document.getElementById('boxes').textContent=(s.boxes||[]).map((b,i)=>(i+1)+'. '+(b.label||'')).join('　');
-  const v=s.video;document.getElementById('vst').textContent=v?('视频：'+(v.frame_age!==null&&v.frame_age<2?v.fps+' 帧/秒':'无画面')):'视频：未开启';
-  const b=s.body||{};document.getElementById('body').textContent=b.posture?('狗：'+({standing:'站着',lying:'趴着'}[b.posture]||b.posture)+(b.busy?' · 正在 '+b.busy:'')):'';
- }catch(e){}
- setTimeout(tick,500);}
-tick();
-document.getElementById('cam').onerror=()=>setTimeout(()=>{document.getElementById('cam').src='/stream?'+Date.now()},2000);
-</script></body></html>"""
-
-
 async def _amain(args):
-    video = None if args.video == "off" else VideoSource(args.video, args.iface_addr).start()
+    video = None if args.replay or args.video == "off" else VideoSource(args.video, args.iface_addr).start()
     dash = Dashboard(video)
-    dash.emit("info", "演示大屏已启动（仅画面模式）")
+    if args.replay:
+        if args.bind != "127.0.0.1":
+            raise ValueError("回放服务仅在本机运行")
+        dash.replay = json.loads(Path(args.replay).read_text(encoding="utf-8"))
+    else:
+        dash.emit("info", "大屏已启动（仅画面模式）" if video else "主机待机，视频、监听和控制均未启用")
     await dash.start(args.bind, args.port)
     while True:
         await asyncio.sleep(3600)
@@ -202,6 +268,7 @@ def main():
     ap.add_argument("--iface-addr", default="192.168.123.222")
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--replay", help="只读历史回放 JSON，禁用视频、指令与问答")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", datefmt="%H:%M:%S")
     try:

@@ -4,7 +4,7 @@
 cd "$(dirname "$0")/.."
 if [[ "$(hostname)" != unitree-a2-pc2 && " $* " != *" --mock "* ]]; then
     echo "✗ 当前机器是 $(hostname)，真机 body 只能在 PC2（unitree-a2-pc2）上运行。"
-    echo "  先 ssh unitree@192.168.123.162，再 cd ~/lhm/A2-dog && ./tools/run_body.sh $*"
+    echo "  先 ssh unitree@192.168.124.162，再 cd ~/lhm/A2-dog && ./tools/run_body.sh $*"
     echo "  （只想在本机联调可以加 --mock）"
     exit 1
 fi

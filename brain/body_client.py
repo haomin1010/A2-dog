@@ -2,6 +2,7 @@
 import asyncio
 import itertools
 import logging
+import time
 
 from common.protocol import HEARTBEAT_INTERVAL, decode, encode
 
@@ -13,6 +14,12 @@ class BodyClient:
         self.host, self.port, self.token = host, port, token
         self.reader = self.writer = None
         self.state = {}
+        self.want_display = False
+        self.layout = None
+        self.is_mock = None
+        self.pong_at = 0.
+        self.display = {}
+        self.route_faults = 0
         self._ids = itertools.count(1)
         self._pending = {}
         self._acks = {}
@@ -26,13 +33,17 @@ class BodyClient:
         self.reader, self.writer = await asyncio.wait_for(
             asyncio.open_connection(self.host, self.port), timeout)
         # 握手：第一条消息必须是 hello（body 配了 A2_TOKEN 时会校验口令）
-        await self._send({"type": "hello", "token": self.token})
+        await self._send({"type": "hello", "token": self.token, "display": int(self.want_display)})
         line = await asyncio.wait_for(self.reader.readline(), timeout)
         reply = decode(line) if line else {"type": "denied", "msg": "连接被关闭"}
         if reply.get("type") != "welcome":
             self.writer.close()
             self.writer = None
             raise PermissionError(reply.get("msg", "握手失败"))
+        self.layout = reply.get("layout")
+        self.is_mock = reply.get("mock")
+        self.pong_at = 0.
+        self.display = {}
         self._tasks = [asyncio.create_task(self._read_loop()), asyncio.create_task(self._heartbeat())]
 
     async def close(self):
@@ -51,7 +62,7 @@ class BodyClient:
     async def _heartbeat(self):
         try:
             while self.connected:
-                await self._send({"type": "ping"})
+                await self._send({"type": "ping", "display": int(self.want_display)})
                 await asyncio.sleep(HEARTBEAT_INTERVAL)
         except (ConnectionError, asyncio.CancelledError):
             pass
@@ -66,6 +77,11 @@ class BodyClient:
                 t = msg.get("type")
                 if t == "pong":
                     self.state = msg.get("state") or {}
+                    self.display = msg.get("display") or {}
+                    self.pong_at = time.monotonic()
+                    if (self.state.get("posture") != "standing"
+                            or not (self.state.get("nav") or {}).get("localized")):
+                        self.route_faults += 1
                 elif t == "result":
                     fut = self._pending.pop(msg.get("id"), None)
                     if fut and not fut.done():

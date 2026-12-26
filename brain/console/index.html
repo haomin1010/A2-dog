@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'">
+  <title>阿波罗 · A2 机器狗控制台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/ui/style.css">
+  <link rel="stylesheet" href="/ui/panels.css">
+  <link rel="stylesheet" href="/ui/console.css">
+</head>
+<body class="loading">
+<header>
+  <div class="bar wrap">
+    <h1><svg class="mark" viewBox="0 0 42 36" aria-hidden="true"><path fill="#54f5d8" d="M0 33 17 3.6a4.5 4.5 0 0 1 7.8 0L42 33H31.8L20.9 13.4 10 33Z"/><path fill="#13bfae" d="m14.2 33 6.7-11.9L27.7 33Z"/></svg><b>A2</b><span>机器狗控制台</span></h1>
+    <nav aria-label="主导航">
+      <button data-page="overview" aria-current="page"><i data-i="grid"></i>监控总览</button>
+      <button data-page="navigation"><i data-i="map"></i>导航地图</button>
+      <button data-page="history"><i data-i="list"></i>运行日志</button>
+    </nav>
+    <div class="tools">
+      <button id="simulation" title="查看通信与地图状态">连接中</button>
+      <span class="divider"></span>
+      <button class="icon screen" id="fullscreen" aria-label="全屏显示" title="全屏显示"><i data-i="expand"></i></button>
+      <button class="icon" id="settings" aria-label="偏好设置" title="偏好设置"><i data-i="settings"></i></button>
+      <button id="emergency" disabled title="发送阻尼请求，机器狗会失去支撑"><i data-i="octagon"></i>阻尼急停</button>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <section class="overview" id="overview" aria-label="监控总览">
+    <section id="camera" class="panel camera" aria-label="前视与导航">
+      <img class="lab" alt="前置相机" id="cameraImage" hidden>
+      <div id="noVideo">正在读取状态…</div>
+      <canvas id="replayMap" hidden></canvas>
+      <div class="cam-top">
+        <div class="source"><span class="dot"></span><b id="camSource">前置相机</b><span class="fps" id="fps">—</span></div>
+        <time id="clock"></time>
+      </div>
+      <div id="taskHud" hidden>
+        <span class="dot"></span><strong id="taskPhase"></strong>
+        <span id="taskLabel"></span><span id="taskCount"></span>
+      </div>
+      <div id="bearing" title="当前目标相对机头的方位，直线距离不代表可通行路径" hidden>
+        <svg viewBox="0 0 44 44" width="40" height="40" aria-hidden="true">
+          <circle cx="22" cy="22" r="20" fill="#132f32" stroke="#56e6d270"/>
+          <path d="M22 3v4M22 37v4M3 22h4M37 22h4" stroke="#8be1ce"/>
+          <path id="pointer" d="M22 9 32 33 22 28 12 33Z" fill="currentColor"/>
+        </svg>
+        <div><b id="bearingLabel"></b><small id="bearingRange"></small></div>
+      </div>
+      <div id="detections" hidden></div>
+      <div class="cam-bottom">
+        <button class="glass" id="layers" aria-pressed="true"><i data-i="layers"></i><span id="layerName">目标方位</span><span class="switch"></span></button>
+        <div class="inline">
+          <button class="icon glass" id="capture" disabled aria-label="保存相机原图" title="保存相机原图"><i data-i="camera"></i></button>
+          <button class="icon glass" id="focus" aria-label="放大画面" title="放大画面"><i data-i="maximize"></i></button>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel device" aria-label="设备状态">
+      <div class="device-main">
+        <div class="device-info">
+          <h2>阿波罗<span>三号机</span></h2>
+          <p>Unitree A2</p>
+          <div class="mode"><span class="dot"></span><span id="mode"></span></div>
+        </div>
+        <div class="robot"><img id="product" hidden alt="宇树 Unitree A2 官方产品图" title="Unitree A2 · 宇树官网"><div class="outline" aria-hidden="true"><i data-i="stand"></i></div></div>
+      </div>
+      <div class="metrics">
+        <div><span><i data-i="battery"></i>双电池</span><b id="cells">—</b></div>
+        <div><span><i data-i="speed"></i><span id="speedTitle">移动速度</span></span><b id="speed"></b></div>
+        <div><span><i data-i="locate"></i>定位状态</span><b id="location"></b></div>
+      </div>
+    </section>
+
+    <section class="panel mission">
+      <div class="heading"><h2><i data-i="route"></i>导航任务</h2>
+        <button class="text-button" id="enlarge" title="查看导航地图"><span id="topo">—</span><i data-i="maximize"></i></button>
+      </div>
+      <button id="miniMap" class="mapbox" aria-label="打开巡航拓扑"><canvas id="miniCanvas"></canvas></button><div id="replaySteps" hidden></div>
+      <div class="mission-bottom"><span id="missionName"></span><span id="progress"></span></div>
+    </section>
+
+    <section class="panel interaction">
+      <div class="heading"><h2><i data-i="wave"></i><span id="feedTitle">语音交互</span></h2>
+        <div class="voice"><span class="wake"></span><div id="listening" role="status"><span id="meter"></span><span id="listenText">未监听</span><small id="listenHint" hidden></small></div></div>
+        <button id="seeLog" class="text-button" hidden>查看全部<i data-i="arrow"></i></button>
+      </div>
+      <div id="feed" tabindex="0" role="log" aria-label="指令和反馈"></div>
+      <form id="chat" autocomplete="off">
+        <div class="choice">
+          <button type="button" id="channel" aria-expanded="false" aria-controls="choices"><span id="channelName">文字指令</span><i data-i="down"></i></button>
+          <div id="choices" hidden><button type="button" data-mode="text"><i data-i="text"></i>文字指令</button><button type="button" data-mode="vision"><i data-i="eye"></i>视觉问答</button></div>
+        </div>
+        <input id="message" maxlength="140" placeholder="输入指令，例如「任务进度」" aria-label="输入文字指令">
+        <button type="button" id="examples" class="icon" title="常用指令" aria-label="常用指令"><i data-i="bolt"></i></button>
+        <button class="send" title="发送" aria-label="发送"><i data-i="send"></i></button>
+      </form>
+    </section>
+    <section class="panel controls" id="playback" hidden>
+      <div class="heading"><h2><i data-i="speed"></i>巡航回放</h2><span id="elapsed"></span></div>
+      <input id="seek" type="range" min="0" step=".01" aria-label="回放进度">
+      <div class="play-row"><button id="play" class="primary">播放</button><select id="rate" aria-label="回放速度"><option value=".5">0.5 ×</option><option value="1">1 ×</option><option value="2" selected>2 ×</option><option value="5">5 ×</option></select></div>
+      <div class="jump-row"><button class="wide" id="jumpAlert">下一条 423</button><button class="wide" id="showAll">完整轨迹</button></div>
+    </section>
+    <section class="panel controls" id="manual">
+      <div class="heading"><h2><i data-i="game"></i>手动控制</h2><button id="keys" class="text-button"><i data-i="keyboard"></i>快捷键</button></div>
+      <div class="actions">
+        <button data-cmd="站起"><i data-i="stand"></i>站起</button>
+        <button data-cmd="趴下"><i data-i="lie"></i>趴下</button>
+        <button data-cmd="左转30度"><i data-i="left"></i>左转 30°</button>
+        <button data-cmd="右转30度"><i data-i="right"></i>右转 30°</button>
+      </div>
+      <div class="run-buttons">
+        <button id="toggle" class="primary"></button>
+        <button id="end"><i data-i="square"></i>取消任务</button>
+      </div>
+    </section>
+  </section>
+
+  <section class="map-view" id="navigation" aria-label="导航地图" hidden>
+    <section class="panel fullmap">
+      <div class="heading"><h2><i data-i="map"></i>导航地图</h2><span class="mapname">—</span></div>
+      <div id="mapArea" class="mapbox">
+        <canvas id="bigMap" aria-label="导航地图，滚轮缩放，左键拖动，单击选点" title="滚轮缩放 · 左键拖动 · 单击选点"></canvas>
+        <div class="zoom">
+          <button class="icon" id="zoomIn" aria-label="放大地图" title="放大"><i data-i="plus"></i></button>
+          <button class="icon" id="zoomOut" aria-label="缩小地图" title="缩小"><i data-i="minus"></i></button>
+          <button class="icon" id="fit" aria-label="地图复位" title="复位"><i data-i="locate"></i></button>
+        </div>
+      </div>
+      <div class="legend"><span>本次轨迹</span><span>规划路径</span><span>当前位置</span><span>423 风险提示</span><small id="scale"></small></div>
+    </section>
+    <aside class="panel details">
+      <h2><i data-i="route"></i>任务详情</h2>
+      <div id="detailStatus"></div>
+      <div class="run-buttons"><button class="primary" id="mapToggle"></button><button id="mapEnd"><i data-i="square"></i>取消任务</button></div>
+      <div id="mapReview" hidden><button class="wide" id="mapPlay">播放</button><input type="range" id="mapSeek" step=".01" min="0" aria-label="地图回放进度"></div>
+      <hr>
+      <label for="point">目标点位</label>
+      <select id="point"></select>
+      <div id="pointInfo"></div>
+      <button id="go" class="wide"><i data-i="nav"></i>前往此点</button>
+      <button id="append" class="wide" hidden><i data-i="plus"></i>修改后续目标</button>
+      <button id="undo" class="wide" hidden>放弃修改</button>
+      <button id="verify" class="wide"><i data-i="locate"></i>核实当前位置</button>
+      <p class="muted" id="mapTip"></p>
+    </aside>
+  </section>
+
+  <section class="panel history" id="history" aria-label="运行日志" hidden>
+    <div class="heading"><h2><i data-i="list"></i>运行日志</h2>
+      <div class="inline"><button id="export" class="text-button"><i data-i="download"></i>导出记录</button><button id="clear" class="icon" aria-label="清空显示" title="清空显示"><i data-i="trash"></i></button></div>
+    </div>
+    <div class="filters">
+      <div id="types"></div>
+      <label><i data-i="search"></i><input type="search" placeholder="搜索运行记录" aria-label="搜索日志" id="query"></label>
+    </div>
+    <div id="events" tabindex="0"></div>
+    <div class="logfoot"><span id="count"></span><button id="newest" class="text-button">回到最新<i data-i="up"></i></button></div>
+  </section>
+</main>
+<dialog id="dialog" aria-labelledby="dialogTitle">
+  <div class="heading"><h2 id="dialogTitle"></h2><button id="close" class="icon" title="关闭" aria-label="关闭"><i data-i="close"></i></button></div>
+  <div id="body"></div>
+</dialog>
+<div id="toast" role="status" hidden></div>
+<script src="/ui/icons.js"></script>
+<script src="/ui/map.js"></script>
+<script src="/ui/replay.js"></script>
+<script src="/ui/console.js"></script>
+<script src="/ui/bootstrap.js"></script>
+</body>
+</html>

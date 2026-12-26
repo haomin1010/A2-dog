@@ -1,92 +1,51 @@
-# A2-dog：语音控制宇树 A2 机器狗
+# 阿波罗 · 宇树 A2 语音巡检与实时控制台
 
-服务器（brain）听语音、调通义大模型规划动作；PC2（body）执行技能、驱动机器狗。
-详见 [docs/architecture.md](docs/architecture.md)，硬件/网络/接口调研见 [docs/system_notes.md](docs/system_notes.md)，
-**真机测试步骤（含接线组网）见 [docs/runbook_phase1.md](docs/runbook_phase1.md)**，
-风险登记见 [docs/risks.md](docs/risks.md)，真机测试中发现的问题见 [docs/known_issues.md](docs/known_issues.md)。
+本分支是 2026 年 12 月 26 日的演示快照。它包含新版大屏、已知点定位、单点导航、暂停与换点、组合任务、视觉问答和结果查询。现场基线为 `d7efe37`。为保护现场资料，发布时将运行代码和通用说明整理成一个独立提交。现场分支与本分支有独立的提交历史。
 
-> 整体方案（2026-11-22）：狗和服务器都没有 GPU，**理解上云、安全留本地**——视觉也交给云端多模态模型，PC2 只做基础动作和视频转发。
+## 当前验收范围
 
-## 准备
-
-```bash
-# 服务器
-conda activate a2-dog            # 已装 openai / dashscope / numpy / unitree_sdk2py
-echo "DASHSCOPE_API_KEY=sk-..." > .env && chmod 600 .env
-```
-
-## 不碰真狗的联调（推荐先做）
-
-```bash
-# 终端 1：假机器人
-python -m body.server --mock --host 127.0.0.1
-# 终端 2
-python -m brain.main --net local                 # 回车说话，或直接打字
-python tools/eval_planner.py                     # 只测规划，不连 body
-```
-
-## 真机
-
-> ⚠ 会让狗真实运动。确认周围空旷、遥控器在手边。
-
-```bash
-# 服务器：同步代码到 PC2（PC2 不能上外网，SDK 一起拷）
-tools/deploy_pc2.sh
-
-# PC2：先只读自检（不发运动指令），再启动服务
-ssh unitree@192.168.124.162
-cd ~/lhm/A2-dog
-tools/run_body.sh --check
-tools/run_body.sh --max-speed 0.3        # 第一次建议限速
-
-# 服务器
-python -m brain.main
-```
-
-终端指令：回车=说话，直接打字=文字指令，`/stop` 停止，`/damp` 急停（阻尼，狗会软倒），`/state` 状态，`/q` 退出。
-说"停/别动/站住"会跳过大模型立即停止。
-
-## 网络（服务器 ↔ PC2）
-
-连接地址是可选项，换网络不用改代码：
-
-- **brain**：`--net wired`（默认，USB 网卡直连 192.168.124.162）/ `--net local`（本机 mock）；默认 `--net dog`（192.168.123.162）；
-  新网络在 `brain/config.py` 的 `NETWORKS` 里加一项，或者直接 `--host <PC2 地址>` / 环境变量 `A2_BODY_HOST`。
-- **body**：默认监听所有网卡（`0.0.0.0:8765`），可用 `--host` 或 `A2_BODY_BIND` 只绑某个网口。
-- **口令（可选，换到共享网络时建议开）**：PC2 和服务器都设置相同的 `A2_TOKEN`，口令不对的连接会被拒绝。
-  服务器写进 `.env`；PC2 上 `A2_TOKEN=xxx tools/run_body.sh`。
-- **部署脚本**：`PC2=unitree@<地址> tools/deploy_pc2.sh`。
-
-## 演示大屏 / 视频（阶段二）
-
-```bash
-# 服务器：只看画面
-python -m brain.dashboard                       # 有线直连 123 网段：直接收相机组播
-python -m brain.dashboard --video relay         # 走 WiFi：先在 PC2 上运行 tools/video_relay.sh
-# 服务器：大模型控制 + 大屏（显示识别原话、规划步骤、执行结果）
-python -m brain.main --dashboard [--video relay]
-
-# 自己电脑上看：端口转发后浏览器打开 http://localhost:8080
-ssh -J jd_10002 -p 2222 -L 8080:localhost:8080 wanxi@localhost
-```
-
-- 截图建测试集：`python tools/capture_frames.py --every 2 --count 50`（存到 `data/frames/`，不进 git）。
-- 视觉接口 `brain/vision.py`：`look(图, 问题)` / `locate(图, 描述)`，A 线任务说明见 [docs/phase2_vision_task.md](docs/phase2_vision_task.md)。
-
-## 配置（环境变量或 .env）
-
-| 变量 | 默认 |
+| 项目 | 现场观察 |
 |---|---|
-| `A2_LLM_MODEL` | `qwen3.5-flash`（更准可用 `qwen3.5-plus`，慢约 0.8s） |
-| `A2_ASR_MODEL` | `qwen3-asr-flash` |
-| `A2_NET` / `A2_BODY_HOST` / `A2_BODY_PORT` | `wired` / 无（覆盖 NET）/ `8765` |
-| `A2_TOKEN` | 空（不校验） |
-| `A2_MIC_DEVICE` | `plughw:CARD=Newmine,DEV=0` |
+| 查询与原地定位 | 未初始化时提示未定位。明确点号后初始化一次，再次查询返回定位有效 |
+| 暂停后改目标 | 前往 6 号点时喊停，报告暂停、原目标和有效定位。改去 8 号点后继续执行新目标 |
+| 暂停后继续 | 前往 8 号点时再次停稳。单说“继续”被忽略，带唤醒词才恢复。随后到达 8 号点，另发指令返回 1 号点 |
+| 定位连续性 | 本轮初始化一次、暂停两次、显式恢复一次。未发生关闭定位。两次停车都处于路径跟随阶段 |
+| 轨迹 | 操作员确认新任务轨迹切换符合预期。最近一轮有效轨迹与风险点在服务内存里保存，刷新网页可取回，服务重启或地图版本改变会清空 |
 
-速度上限在 `body/skills.py` 的 `MotionConfig`。
+转向和到点微调时的暂停、异常终止后的重新定位已做模拟。现场仍需分阶段验证。未测得从口令开始到实际停稳的端到端时间。423 表示规划风险提示，不能直接认定为现场碰撞。大屏和语音均不能替代现场遥控器。
 
-## 加一个新工具
+## 从哪里开始
 
-1. `common/tools.py` 的 `TOOL_SPECS` 加定义（名字、描述、参数）。
-2. `body/skills.py` 的 `Skills` 加同名 async 方法。
-3. 必要时在 `brain/planner.py` 的提示词里加使用规则，跑 `tools/eval_planner.py` 回归。
+- [暂停、取消、状态问答和真机验收](docs/A2-010-hold.md)
+- [控制台、只读预览、回放和地图显示](docs/A2-010-console.md)
+- [项目架构](docs/architecture.md) 和 [旧版环境说明](README-legacy.md)。历史脚本里的网卡、设备和目录只是示例，不能直接覆盖现有服务。
+
+Linux 主机运行 `brain`，负责语音识别、规划、任务执行、结果记录和大屏。PC2 运行 `body`，连接 SDK 和导航服务。浏览器通过本机端口转发访问 Linux 大屏。须使用同一版本的两端程序，避免同时启动多个控制客户端。
+
+## 先做离线检查
+
+在仓库根目录使用已配置的 Python 3.10 项目环境。下列模拟不接入真机，使用合成地图、模拟输入及本机回环接口。
+
+~~~bash
+export PYTHONPATH="$PWD"
+python tools/sim_motion_trail.py
+python tools/sim_hold_recovery.py
+python tools/sim_console.py --video-test
+python tools/sim_leg_control.py
+~~~
+
+仅预览模拟大屏可执行 `python tools/sim_console.py --browser`，在 75 秒内打开本机 `http://127.0.0.1:18095/`。界面指令只在模拟服务内回显。
+
+## 接入现场前
+
+1. 向设备维护人核实 PC2 地址、网络、SDK、服务版本、定位图及拓扑。部署资料、录音、现场图片、地图、云服务密钥、操作日志和历史轨迹不在仓库中。两个版本的运行目录和部署方式可能不同。
+2. 机载端入口为 `body.server`。现场演示使用 `A2_PAUSE_TRIAL=1` 和 `A2_REPLACE_TRIAL=1`，暂停与换点仍有设备和地图前提。启动模板 `tools/start_lab_empty0_voice.sh` 含场地特定的接口、地图和路径，须先核对。不在运行中的目录直接部署。
+3. Linux 入口为 `brain.main --dashboard --wake`，示例环境使用 `A2_NEWMINE_VAD=1`、单路视频中继及本机 8080 端口。仅在受控网络中运行，按现场设置匹配两端的 `A2_TOKEN`。大屏只绑定回环地址，通过 SSH 隧道访问。未唤醒语句也可能经过云端转写。
+4. 上线时先核对连接、地图和定位。只有现场人员确认站姿、点号、朝向及路线，且能随时遥控接管时才进行运动测试。命令提交成功仅表示已接收，需核对机载回执。
+
+## 大屏行为
+
+- 语音区分别显示收音、识别、播报和回声保护，视频上叠加任务阶段、目标和步骤。任务执行期间仍可监听适用的停车短句。目标方位箭头仅在画面、目标和定位有效时显示，指示方位与直线距离。
+- 地图支持滚轮缩放、拖动和复位。新任务出现约 8 厘米连续实测位移后才切换轨迹和风险点。同一组合任务、暂停、续走、换点保留同一条轨迹。起终点接近时合并标记。终点表示最后一次有效采样，到达与否由执行结果确认。
+- 当前只展示匹配的拓扑和可选俯视底图。实际规划线依赖机载反馈。编辑地图和自动全局重定位不在本次交付范围。
+- 设备图可由现场在 `data/console/a2.png` 单独配置，缺图回退至线稿。[宇树 A2](https://www.unitree.com/A2/) 的产品图不随仓库分发。

@@ -27,8 +27,8 @@ ASR_MODEL = os.environ.get("A2_ASR_MODEL", "qwen3-asr-flash")
 # 连 PC2 的网络配置：按名字选（--net / A2_NET），也可以用 --host / A2_BODY_HOST 直接指定地址覆盖。
 # 换网络时在这里加一项即可，例如 "wifi": "192.168.x.x"。
 NETWORKS = {
-    "dog": "192.168.123.162",     # 服务器在狗的 123 网段（有线直连或 WiFi A2-Lab），PC2 的 eth0
-    "wired124": "192.168.124.162",  # 旧接法：服务器 USB 网卡只通 PC2 的 net1
+    "dog": "192.168.124.162",     # 默认（2026-12 起）：服务器 WiFi（设备专网 124 网段）→ PC2 的 net1
+    "dog123": "192.168.123.162",  # 旧接法：服务器有 123 网段地址时直连 PC2 的 eth0（现在用不上）
     "local": "127.0.0.1",         # 本机 mock 联调
 }
 DEFAULT_NET = os.environ.get("A2_NET", "dog")

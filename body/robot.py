@@ -71,6 +71,7 @@ class RealRobot(RobotBase):
 
         self._state_lock = threading.Lock()
         self._pose = None
+        self.display_speed = None
         self._pose_t = 0.0
         self._sub = ChannelSubscriber("rt/sportmodestate", SportModeState_)
         self._sub.Init(self._on_state, 10)
@@ -82,6 +83,11 @@ class RealRobot(RobotBase):
              "yaw": quat_to_yaw(msg.imu_state.quaternion), "mode": int(msg.mode)}
         with self._state_lock:
             self._pose, self._pose_t = p, time.monotonic()
+        try:
+            speed = math.hypot(float(msg.velocity[0]), float(msg.velocity[1]))
+            self.display_speed = round(speed, 2) if math.isfinite(speed) else None
+        except (AttributeError, IndexError, TypeError, ValueError):
+            self.display_speed = None
 
     def pose(self) -> Optional[dict]:
         with self._state_lock:

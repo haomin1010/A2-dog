@@ -19,7 +19,7 @@
 
 ## 1. 开机前：服务器自测（狗不用开机）
 
-登录服务器：`ssh -J jd_10002 -p 2222 wanxi@localhost`
+登录服务器：`ssh demo-host`
 
 ```bash
 cd ~/workspace/code/A2-dog
@@ -63,7 +63,7 @@ python -m brain.main --net local
 
 ### 2.1 网络（服务器上）
 ```bash
-ip -br addr show enxec1ac314450f     # 应看到 192.168.124.222/24 和 192.168.123.222/24
+ip -br addr | grep 192.168.124       # 2026-12 起走 WiFi：应看到 wlx… 192.168.124.210/24
 ping -c 3 192.168.124.162            # PC2 要通
 ```
 网卡没 IP：`sudo nmcli con up unitree-a2`。仍不通 → 附录 A 检查接线。
@@ -225,13 +225,13 @@ tools/run_body.sh
 ## 附录 A：接线与组网（线已接好时跳过）
 
 ```
-  你的电脑 ──SSH(跳板 jd_10002)──► 服务器 ──USB 千兆网卡──网线──► 狗的对外网口 ──► PC2 net1
+  你的电脑 ──SSH(跳板 jump-host)──► 服务器 ──USB 千兆网卡──网线──► 狗的对外网口 ──► PC2 net1
                                      │                                         PC2 eth0 ──狗内网──► PC1
                                      └─ USB 麦克风（Newmine）
 ```
 
 1. **麦克风**：USB 麦克风插服务器。
-2. **网线**：服务器上的 USB 千兆网卡（ASIX AX88179，接口名 `enxec1ac314450f`）→ 网线 → 狗身上连 PC2 的千兆网口（PC2 侧是 `net1`，板载 Intel I219）。
+2. **网线**：服务器上的 USB 千兆网卡（ASIX AX88179，接口名 `DEVICE_INTERFACE`）→ 网线 → 狗身上连 PC2 的千兆网口（PC2 侧是 `net1`，板载 Intel I219）。
    PC2 与 PC1 之间（`eth0`，123 网段）是狗内部连好的，不用管。
 3. **服务器网卡 IP**：由 NetworkManager 连接 `unitree-a2` 自动配置（已开自动连接，插上即生效）。没生效时：`sudo nmcli con up unitree-a2`。
 4. 检查方法见 2.1。

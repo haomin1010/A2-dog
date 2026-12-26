@@ -14,20 +14,33 @@ from brain import config  # noqa: E402
 from brain.planner import Planner  # noqa: E402
 from common.tools import describe  # noqa: E402
 
+S = "站着；可去的地点：门口、起点"       # 已标记地点
+L = "趴着；可去的地点：门口、起点"
+N = "站着；可去的地点：无（还没有标记任何地点）"
+
 CASES = [
-    ("趴着", "起来"),
-    ("趴着", "站起来往前快跑三米然后向左转半圈再趴下"),
-    ("站着", "过来"),
-    ("站着", "往后退两步"),
-    ("站着", "转个身"),
-    ("站着", "向右转一圈然后说你好"),
-    ("站着", "赶紧冲过去"),
-    ("站着", "往左边挪一点点"),
-    ("站着", "原地等三秒再趴下"),
-    ("站着", "去门口看看有没有人"),
-    ("站着", "今天天气怎么样"),
-    ("站着", "从楼梯上跳下去"),
-    ("趴着", "往钱走两米"),  # 语音识别错字
+    (L, "起来"),
+    (L, "站起来往前快跑三米然后向左转半圈再趴下"),
+    (S, "过来"),
+    (S, "往后退两步"),
+    (S, "转个身"),
+    (S, "向右转一圈然后说你好"),
+    (S, "赶紧冲过去"),
+    (S, "往左边挪一点点"),
+    (S, "原地等三秒再趴下"),
+    (S, "今天天气怎么样"),
+    (S, "从楼梯上跳下去"),
+    (L, "往钱走两米"),  # 语音识别错字
+    # ---- 导航 go_to ----
+    (S, "去门口"),                         # 期望 go_to(门口)
+    (L, "去大门那边"),                     # 期望 go_to(门口)（趴着也可以直接 go_to，body 会自动站起）
+    (S, "去门口看看有没有人"),             # 期望 go_to(门口) + look
+    (S, "去门口找一下穿红衣服的人"),       # 期望 go_to(门口) + find
+    (S, "回来吧"),                         # 期望 go_to(起点)
+    (S, "去门口然后回到起点趴下"),         # 期望 go_to(门口) + go_to(起点) + lie_down
+    (S, "去厨房"),                         # 期望 speak 说明没去过
+    (N, "去门口看看有没有人"),             # 没有地点：期望 speak，不能编造 go_to
+    (S, "走到那个穿红衣服的人跟前"),       # 期望 find + speak（不是 go_to）
 ]
 
 
@@ -42,7 +55,7 @@ def main():
         steps, reply, dt = planner.plan(text, state)
         total += dt
         plan = " → ".join(describe(n, a) for n, a in steps) or f"（无动作）{reply}"
-        print(f"{dt:5.2f}s [{state}] {text}\n        {plan}")
+        print(f"{dt:5.2f}s [{state.split('；')[0]}{'' if '门口' in state else '·无地点'}] {text}\n        {plan}")
     print(f"平均 {total / len(CASES):.2f}s（{args.model}）")
 
 

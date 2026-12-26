@@ -28,8 +28,16 @@ from openai import OpenAI
 
 from . import config
 
-DEFAULT_MODEL = "qwen3.5-flash"
-SEND_WIDTH = 960  # 上传前缩放到的宽度（越小越快越省，但小目标会看不清）
+DEFAULT_MODEL = "qwen3.5-omni-flash"
+SEND_WIDTH = 1280  # 上传前缩放到的宽度（960 下颜色/细节不够，误判多；1280 实测更好）
+
+# ---- A 线实测（2026-11-25）----
+# 20 张合成基准（真实背景贴色块，GT 精确）+ 9 张真实人像人工标框，均在 SEND_WIDTH=960 下：
+#   qwen3.5-flash       平均 IoU 0.948，P50 2.24s，923 token   ← 精度最好，最慢
+#   qwen3.5-omni-flash  平均 IoU 0.914，P50 0.62s，754 token   ← 快 3.6 倍，精度够用
+#   qwen3-vl-plus       平均 IoU 0.974（@1920），P50 1.79s，2284 token
+# find() 转一圈最多调用 8 次视觉，延迟会累积（2.24s→约 18s，0.62s→约 5s）。
+# 对比可用：bash tools/start_brain_screen.sh --vision-model qwen3.5-omni-flash
 
 
 @dataclass
@@ -68,7 +76,7 @@ def _to_data_url(image: np.ndarray) -> str:
 def _ask(image: np.ndarray, prompt: str, model: str):
     t = time.monotonic()
     r = _get_client().chat.completions.create(
-        model=model, temperature=0.1, extra_body={"enable_thinking": False},
+        model=model, temperature=0, extra_body={"enable_thinking": False},
         messages=[{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": _to_data_url(image)}},
             {"type": "text", "text": prompt}]}])
@@ -99,9 +107,12 @@ def _boxes_from(obj) -> List[Target]:
         if not (isinstance(b, list) and len(b) == 4):
             continue
         try:
-            x1, y1, x2, y2 = (min(max(float(v) / 1000.0, 0.0), 1.0) for v in b)
+            vals = [float(v) for v in b]
         except (TypeError, ValueError):
             continue
+        # A 线实测：Qwen 系给 0~1000 相对坐标；个别模型/版本会直接给 0~1，这里自适应
+        scale = 1.0 if max(vals) <= 1.5 else 1000.0
+        x1, y1, x2, y2 = (min(max(v / scale, 0.0), 1.0) for v in vals)
         if x2 > x1 and y2 > y1:
             out.append(Target([x1, y1, x2, y2], str(it.get("label") or it.get("desc") or ""),
                               float(it.get("score", 1.0))))
@@ -109,21 +120,46 @@ def _boxes_from(obj) -> List[Target]:
 
 
 def look(image: np.ndarray, question: str, model: str = DEFAULT_MODEL) -> LookResult:
-    prompt = (f"你是机器狗的眼睛，这是它前方相机的画面（广角、机位很低）。请用一两句中文简短回答：{question}\n"
-              "如果回答涉及画面中的具体物体或人，在回答后另起一行输出 JSON："
-              '{"targets": [{"label": "名称", "bbox": [x1,y1,x2,y2]}]}，bbox 为 0~1000 的相对坐标。')
+    prompt = (
+        f"你是机器狗的眼睛，这是它前方相机的画面（广角、机位很低，室内可能偏暗）。请回答：{question}\n"
+        "回答要求：\n"
+        "1) 用一两句中文，按这几方面**逐项**说清楚（画面里没有的也要写「无」）："
+        "桌椅家具 / 门和窗 / 地面上的东西（地垫、纸箱、线缆）/ 人（几个人、在做什么）/ 其他显眼物体。\n"
+        "2) 同类物体必须**全部**列出，不要只挑一两个（例如有两扇门就都要提到）。\n"
+        "3) 回答后另起一行输出 JSON，把画面中能定位的物体都放进去（最多 8 个，按显著程度排序）：\n"
+        '{"targets": [{"label": "名称", "bbox": [x1,y1,x2,y2]}]}\n'
+        "bbox 为 0~1000 的相对坐标；没有可定位物体就输出 {\"targets\": []}。"
+    )
     raw, dt = _ask(image, prompt, model)
     answer = re.split(r"```|\{", raw, maxsplit=1)[0].strip() or raw
     return LookResult(answer=answer, targets=_boxes_from(_parse_json(raw)), latency=dt, raw=raw)
 
 
 def locate(image: np.ndarray, description: str, model: str = DEFAULT_MODEL) -> List[Target]:
-    prompt = (f"这是机器狗前方相机的画面（广角、机位很低）。找出画面中所有符合描述的目标：「{description}」。"
-              "只输出 JSON，不要其他文字："
-              '{"targets": [{"label": "简短描述", "bbox": [x1,y1,x2,y2], "score": 0~1 的置信度}]}，'
-              "bbox 为 0~1000 的相对坐标，按置信度从高到低。没有符合的目标就输出 {\"targets\": []}。")
-    raw, _ = _ask(image, prompt, model)
-    targets = _boxes_from(_parse_json(raw))
+    prompt = (
+        f"这是机器狗前方相机的画面（广角、机位很低）。找出画面中**明显符合**描述的目标：「{description}」。\n"
+        "严格性要求（非常重要）：\n"
+        "1) 颜色/材质描述指目标的**大块主体**；小块点缀、logo、袖口、领口、肩部拼色、阴影**都不算**。\n"
+        "   例：描述「黑色上衣的人」→ 只有上衣主体是黑色才算；浅色羽绒服带黑色肩部拼色**不算**。\n"
+        "2) 宁可漏报，不要误报。画面里没有明显符合的目标时，必须输出 {\"targets\": []}，"
+        "不要挑一个最接近的凑数。\n"
+        "3) 只输出 JSON，不要其他文字：\n"
+        '{"targets": [{"label": "简短描述", "bbox": [x1,y1,x2,y2], "score": 0~1 的置信度}]}\n'
+        "   bbox 为 0~1000 的相对坐标，按置信度从高到低；没有目标就输出 {\"targets\": []}。"
+    )
+    targets = []
+    for attempt in range(2):            # 失败兜底：解析不出 JSON 就重试一次
+        raw, _ = _ask(image, prompt, model)
+        obj = _parse_json(raw)
+        items = obj if isinstance(obj, list) else (
+            obj.get("targets", obj.get("people")) if isinstance(obj, dict) else None)
+        if isinstance(items, list):
+            targets = _boxes_from(items)
+            if len(targets) == len(items):
+                break
+    else:
+        from brain.survey import InvalidObservation
+        raise InvalidObservation("视觉返回格式异常，无法确认数量")
     return sorted(targets, key=lambda t: -t.score)
 
 
